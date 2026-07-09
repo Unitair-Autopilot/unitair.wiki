@@ -1,0 +1,612 @@
+% Unitair: 2021 Report
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%% SETUP
+
+\documentclass{scrreprt}  % report
+\addtokomafont{disposition}{\rmfamily}  % roman font
+
+\input{inc/header.tex}  % common includes
+\usepackage{fancyhdr}  % fancy headers
+\usepackage{lastpage}  % page counter
+\usepackage{framed}  % colored text-boxes
+
+\pagestyle{fancy}  % use fancy headers by default
+\cfoot{\thepage\ of \pageref*{LastPage}}  % show page #/total
+
+% Put page count on plain-style pages too (but not empty-style pages)
+\fancypagestyle{plain}{
+  \fancyhf{}
+  \fancyhf[cf]{}
+  \renewcommand*\headrulewidth{0pt}
+  \cfoot{\thepage\ of \pageref*{LastPage}}
+}
+
+\renewcommand{\bibname}{References}  % rename bibliography
+\usepackage[nottoc,numbib]{tocbibind}  % count bibliography in TOC
+
+\begin{document}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%% TITLE
+
+\title{
+  \includegraphics[width=\linewidth-1in]{inc/mitll_logo.png}\\[2in]
+  \underline{Unitair}\\Unified Guidance, Navigation, and Control Implementation for\\Unmanned Aerial Vehicles
+}
+
+\subtitle{2021 Report}
+
+\author{Jason Nezvadovitz \and Navid Shahrestani}
+
+\date{October 29\textsuperscript{th} 2021}
+
+\maketitle
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%% TOC
+
+\setuptoc{toc}{leveldown}
+
+\tableofcontents
+
+\thispagestyle{empty}
+
+\clearpage
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%% BODY
+
+\chapter{Introduction}
+\label{cha:introduction}
+
+Unmanned aerial vehicles (UAVs) have a prominent role in a wide variety of programs at MIT Lincoln Laboratory (MITLL). They continue to serve as platforms for sensor development, testbeds for artificial intelligence (AI) algorithms, core components of intelligence, surveillance, and reconnaissance (ISR) capabilities, and more.\\
+
+Typically, such programs desire a reliable commercial-off-the-shelf (COTS) vehicle that can autonomously fly prescribed paths. The low-level guidance, navigation, and control (GNC) ``autopilot'' software enabling that basic autonomy is not supposed to be the focus of the program, but rather a ``solved problem'' that simply enables the main novel development, be it the payload or higher-level algorithms.\\
+
+Unfortunately, in reality, a large portion of initial program effort is usually spent on autopilot development. Specifically, time is spent adapting and consequently debugging an open-source autopilot like PX4 or ArduPilot. The primary purpose of this Technology Initiative (TI) is to forgo tacking-on autopilot development to larger programs, and instead direct a dedicated effort to the development of a unified, high-performance but easy-to-use autopilot for lab-wide support.\\
+
+We are targeting the following design goals for this autopilot, dubbed ``Unitair.''
+\begin{enumerate}
+  \item \textbf{Minimal moving parts:} All processing is performed on a single COTS computer using a single middleware environment
+  \item \textbf{One size fits all:} Fixed-wing and multirotor UAVs of arbitrary geometries are handled by a single GNC architecture that can integrate easily with higher-level or mission-specific autonomy software
+  \item \textbf{State of the art:} The selected algorithms provide the foremost of modern GNC
+  \item \textbf{Interpretable:} The code clearly reflects the algorithm architecture with a well-documented, consistent, and lean object-oriented design
+\end{enumerate}
+
+%%%%%%%%%%
+
+\section{Existing Systems}
+\label{sec:existing_systems}
+
+The most common autopilot in use at MITLL is a modified version of \href{https://github.com/PX4/Firmware}{PX4}, a long-standing, open-source software stack built collectively by the hobby-drone community. However, its maturity is to some extent its downfall. With over 500,000 lines of code (excluding comments) from over 100 different contributors, it is a massive and difficult to parse code-base, which can quickly become a ``house of cards'' situation with a challenging learning curve. This sentiment is shared well beyond just us; here is an excerpt from the documentation of a more recent open-source autopilot project \href{https://rosflight.org/}{ROSflight}:
+
+\begin{shadequote}
+  ``The other [autopilot] options that we tried were limited in bandwidth for streaming sensor data, and the APIs for sending control setpoints were confusing and difficult to implement. Perhaps most importantly, the code was sometimes so complex (feature-rich, but complicated) that it was difficult to figure out what the autopilot was actually doing. In talking to other researchers and industry members, we found that many people shared similar frustrations.'' -- ROSflight Team
+\end{shadequote}
+
+We believe this quote to be tacitly referencing PX4 and its fork ArduPilot. ROSflight is aiming to solve the interpretability problem of PX4 by starting from scratch and remaining lean. However, their architecture still targets using a microprocessor separate from the main UAV computer, which we believe unnecessarily complicates UAVs. Moreover, their current software doesn't meet our ``one size fits all'' and ``state of the art'' goals.\\
+
+The vast majority of other open-source autopilots (with popularity extending beyond a single university lab) are intended for the hobby remote-controlled (RC) drone community. They only provide basic attitude stabilization for ease of human-piloting, and are not intended or prepared to be the foundation of any cutting-edge autonomous system.
+
+%%%%%%%%%%
+
+\section{Technical Overview}
+\label{sec:technical_overview}
+
+Unitair can be succinctly described by the block diagram in Figure \ref{fig:gnc_blocks}.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{inc/gnc_blocks.png}
+  \caption{The Unitair top-level block-diagram.}
+  \label{fig:gnc_blocks}
+\end{figure}
+
+The typical use-case is that the ``mission'' (either a commanding human or higher-level autonomy code) requests Unitair to have the UAV track an arbitrarily long time-series of positions called a path. For Unitair, a path is an expressive request because tracking is handled as a vehicle-aware constrained optimization. E.g., for a multirotor, a path with just one position will result in a hover at that position, while for a conventional fixed-wing, it will result in a minimum-radius orbit (often called a ``loiter'') about that position. These emergent behaviors are described more in Section \ref{sec:planner}.\\
+
+Each blue block represents a single asynchronous executable running a certain algorithm. These are listed below along with some key details.
+\begin{itemize}
+  \item \textbf{Planner:} Model-predictive controller (MPC) to express path-tracking as optimization
+  \begin{itemize}
+    \item Aerodynamic forces are parameterized in a way that is easy to manually tune
+    \item A constraint on airspeed allows the model to treat angular velocity as a control without worrying about how attitude authority is velocity dependent
+    \item Differential dynamic-programming (DDP) naturally handles the state manifold
+  \end{itemize}
+  \item \textbf{Regulator:} Adaptive feedback controller to track the planned angular velocities
+  \begin{itemize}
+    \item Typical PI plus a Lyapunov-theoretic adaptive term to ease tuning
+    \item Designed to account for airspeed without extensive vehicle profiling
+  \end{itemize}
+  \item \textbf{Allocator:} Sequential quadratic-programming (SQP) to map a wrench onto actuators
+  \begin{itemize}
+    \item Incorporates the PX4-style fixed-wing ``mixer'' into the more principled framework typically employed by multirotors and spacecraft
+  \end{itemize}
+  \item \textbf{Estimator:} Extended Kalman filter (EKF) to fuse sensors into a belief state
+  \begin{itemize}
+    \item Same Lie-theoretic formulation used in military-grade navigation systems
+    \item Platform agnostic by treating the inertial measurement unit (IMU) as process
+    \item Highly efficient leverage of Jacobian sparsity
+  \end{itemize}
+\end{itemize}
+
+Finally, the orange block represents a collection of asynchronous drivers reading from sensors and signaling actuators (detailed in Chapter \ref{cha:hardware}). All software is written in C++ with the exception of some UI tools written in Python. Unlike the other autopilots we have researched, Unitair has \textit{every} block in the diagram running on a single-board computer (SBC), thus cutting out the need for handling a microprocessor.\\
+
+A microprocessor separate from the main ``mission computer'' is especially cumbersome when the user wishes to access or interface with any of the lower-level algorithms directly. For example, integrating vision-based navigation with PX4's estimator firmware has required some surprisingly challenging plumbing on a number of MITLL programs. Forgoing the microprocessor allows for simpler runtime introspection, runtime reconfiguration, physical packaging, and software management. Part of this TI's novelty is in demonstrating that a single modern computer's bandwidth is sufficient for most UAVs.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\chapter{Hardware}
+\label{cha:hardware}
+
+The Unitair hardware architecture (shown in Figure \ref{fig:hardware_blocks}) strives to simplify the canonical mixed microcontroller/SBC paradigm by eliminating the microcontroller entirely and migrating that functionality to the SBC. As with any engineering decision, there are trade-offs that must be weighed, and in this case we chose to trade-off the deterministic real-time performance guarantees provided by a microcontroller in an effort to create a system that is easy for developers of all backgrounds to interface, modify, and extend.\\
+
+As detailed in Section \ref{sec:profiling}, hardware benchmarking of our system shows that a Linux-based OS running ROS (patched with the PREMPT-RT patch) is capable of meeting the timing required for reliable UAV flight. Future migration to ROS 2.0 could potentially allow the same easy-to-use system to also provide some level of real-time software guarantees \cite{determinism_roscon} \cite{realtime_roscon}. Thus, forgoing the microcontroller is a well justified trade-off.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{inc/hardware_blocks.png}
+  \caption{The Unitair hardware block-diagram.\ Part numbers are provided as examples for the general device suite that a Unitair UAV would employ.}
+  \label{fig:hardware_blocks}
+\end{figure}
+
+%%%%%%%%%%
+
+\section{Device Selection}
+\label{sec:selection}
+
+For this project we chose to leverage the immense growth of commercial UAVs in the last decade, which has created a market for cheap and readily available sensors and processors \cite{unmanned_aircraft_systems}. Below is a brief description of each component:
+
+\begin{itemize}
+  \item \textbf{Exteroception sensors}:  Acquire information about the environment
+  \begin{itemize}
+    \item Depth Camera (Intel Realsense)
+    \begin{itemize}
+      \item Active IR stereo camera for simultaneous localization and mapping
+    \end{itemize}
+    \item LIDAR (Hokuyo UST-10LX)
+    \begin{itemize}
+      \item Small-form factor 2D LIDAR for simultaneous localization and mapping
+    \end{itemize}
+  \end{itemize}
+  \item \textbf{Proprioceptive sensors}: Measure values internal to the system
+  \begin{itemize}
+    \item 9DOF IMU (NXP FXOS8200 + FXAS21002)
+    \begin{itemize}
+      \item Measures linear acceleration, rotational velocity, and magnetic field to determine the orientation of a vehicle
+      \item Accuracy of this device heavily impacts overall system performance, therefore a survey was performed (shown in Table \ref{tab:gyro_comparison}) to evaluate the ``zero-rate-level'' (the deviation of output signal from the ideal while stationary) across common commercial gyroscopes
+    \end{itemize}
+    \item Barometer (BMP280)
+    \begin{itemize}
+      \item Measures atmospheric pressure to determine altitude.
+    \end{itemize}
+    \item Airspeed (MS5525)
+    \begin{itemize}
+      \item Pressure transducer that measures differential pressure within a pitot tube (needed for outdoor operation where wind can cause significant deviations between airspeed and ground speed).
+    \end{itemize}
+  \end{itemize}
+  \item \textbf{Actuation}: Drives thruster motors and control-surface servos
+  \begin{itemize}
+    \item PWM driver (PCA9685)
+    \begin{itemize}
+      \item Generates up to 16 control signals, each of which can control an electronic speed controller (ESC) or servo
+    \end{itemize}
+    \item RC receiver (RFD 900x)
+    \begin{itemize}
+      \item Provides safety mechanism for user to remotely disable all actuators
+    \end{itemize}
+  \end{itemize}
+  \item \textbf{Compute:} Responsible for running all algorithms
+  \begin{itemize}
+    \item SBC (Jetson Nano or NX)
+    \begin{itemize}
+      \item Executes the entire GNC stack on a fraction of the CPU, leaving both CPU and GPU open for mission-specific processing
+    \end{itemize}
+  \end{itemize}
+\end{itemize}
+
+\begin{table}[h]
+  \centering
+  \includegraphics[width=\linewidth-1.5in]{inc/gyro_comparison.png}
+  \caption{Gyroscope zero-rate-level comparison in degrees per second.}
+  \label{tab:gyro_comparison}
+\end{table}
+
+%%%%%%%%%%
+
+\section{Real-Time Performance}
+\label{sec:profiling}
+
+Real-time systems are a large focus in the aviation community, and have generated a wealth of documentation to support certification authorities such as the FAA (e.g. DO-178C). The term ``real-time'' is often conflated with low-latency, or how quickly a system is able to process information. However, real-time computing refers to how deterministic a system is in meeting a specified timing constraint (i.e. deadline) no matter what the actual timing constraint may be.\\
+
+If a system can guarantee that its outputs will be logically correct and that it will meet the deadlines specified for that computation, then it can be classified as ``real-time''. Depending on the criticality of meeting that deadline, a system can be further categorized as ``hard real-time'' if missing a deadline is considered a total system failure (e.g. a rocket engine control unit), ``firm real-time'' if missing a deadline renders that computation invalid but does not cause a system failure (e.g. a robot assembly line), or ``soft real-time'' if a missed deadline degrades performance but does not render the computation invalid (e.g. a video delivery service).\\
+
+A system supporting real-time operation requires both an operating system kernel that allows full preemption and user-space software (libraries and applications) designed to eliminate or mitigate the use of non-deterministic operations. The former was addressed by the Linux operating system's PREEMPT\_RT kernel patch, the latter requires careful software engineering effort to employ the following guidelines:
+
+\begin{itemize}
+  \item Memory Management
+  \begin{itemize}
+    \item Pre-allocate stack with fixed size objects
+    \item Dynamic memory allocation done before any real-time code is executed, then locking virtual address space to a fixed size to prevent returning de-allocated memory to the kernel
+    \item Use of ``real-time safe'' memory allocators such as Two-Level Segregated Fit
+    \item Limit operations with poor cache locality (such as with executing inherited functions; which requires the program to access data used in the function, the vtable for the associated class, and the function instructions, all of which may or may not be stored in the cache together)
+    \item Avoid exception handling to limit the amount of memory that gets pushed to the stack
+  \end{itemize}
+  \item Device I/O
+  \begin{itemize}
+    \item Keep all disk read/writes and any interaction with physical devices out of ``real-time'' code sections
+  \end{itemize}
+  \item Multi-threaded programming
+  \begin{itemize}
+    \item Create all threads at the start of a program to confine thread allocation nondeterminism
+    \item Avoid priority inversion by utilizing priority inheritance, lock-free data structures, or the complete avoidance of blocking synchronization primitives
+    \item Avoid the use of forks or spinlocks
+  \end{itemize}
+\end{itemize}
+
+Profiling was performed on our flight hardware to measure process latency and jitter across various operating regimes. The sample results shown in Figure \ref{fig:profiling_histograms} indicate that the system is capable of meeting timing constraints that are much smaller in magnitude than the control bandwidth required for typical subsonic UAVs. The histogram below was generated by profiling the process loop over the course of 10 minutes and artificially loading the CPU using the Linux ``stress'' tool.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth-1.5in]{inc/profiling_histograms.png}
+  \caption{Loop-rate histogram for the state estimator (5 ms integration timestep).}
+  \label{fig:profiling_histograms}
+\end{figure}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\chapter{Software}
+\label{cha:software}
+
+There is an extensive, ever-evolving wealth of research on GNC algorithms for UAVs. Individually, the algorithms employed by Unitair are not novel, rather tried-and-true. These are: differential dynamic-programming (DDP) \cite{planner_1} \cite{planner_2}, Lyapunov-gradient-based adaptive control \cite{regulator_1} \cite{regulator_2}, sequential quadratic-programming (SQP) control allocation \cite{allocator}, and extended Kalman filtering (EKF) \cite{estimator_1} \cite{estimator_2} \cite{mit_fixed_wing}.\\
+
+However, there is a degree of novelty in how Unitair is applying these algorithms. Typical UAV papers detail application for either a multirotor \textit{or} a fixed-wing. This is because of a very important distinction between their dynamics: a multirotor's attitude authority is effectively independent of its airspeed. This allows multirotors to cascade a translational control system on top of an independent attitude control system, with the benefit that each subsystem becomes significantly simpler.\\
+
+For fixed-wings to utilize the same cascade, the current UAV literature requires (sometimes implicitly) modeling or restricting aerodynamic regimes because:
+\begin{itemize}
+  \item An attitude controller requires different tuning depending on the airspeed
+  \item A translational motion planner needs to consider how airspeed affects the fulfillment of attitude commands
+\end{itemize}
+
+Modeling aerodynamic regimes requires wind-tunnel tests or CFD, both of which are usually out-of-scope for UAV research programs where the focus is autonomy rather than vehicle design. Therefore, most researchers resign to restricting their fixed-wing to a narrow regime (e.g. ``coordinated-turn'') and move on to the higher-level tasks.\\
+
+Unitair's GNC architecture is designed to alleviate this burden for fixed-wings, without sacrificing applicability to multirotors. To accomplish this, we formulate the translational planner and the attitude regulator in somewhat novel ways detailed in Sections \ref{sec:planner} and \ref{sec:regulator} respectively.
+
+%%%%%%%%%%
+
+\section{Motion Planner}
+\label{sec:planner}
+
+The planner is responsible for generating angular velocity and thrust commands that, if fulfilled, will cause the UAV to track the path (a position time-series) specified by the user (a human or higher-level software). This is accomplished via model-predictive control (MPC): a trajectory optimization problem is solved from the current state estimate, and then the first decision of the solution is executed before re-solving the optimization again from the new state estimate.\\
+
+The dynamics for the trajectory optimization are the usual rigid-body equations \cite{mit_fixed_wing}:
+\begin{align}
+  \dot{p} &= Rv\\
+  \dot{v} &= \frac{1}{m}f + R^{\tr}g - \omega \times v \label{eqn:newtons_law} \\
+  \dot{R} &= R [\omega]_{\times} \label{eqn:rotation_dynamic}
+\end{align}
+where $p(t) \in \mathbb{R}^3$ is the position of the center-of-mass (COM) expressed in world (inertial) coordinates, $v(t) \in \mathbb{R}^3$ is the velocity of the COM relative to the world expressed in body (co-rotating, COM-centered) coordinates, $R(t) \in \mathbb{SO}3$ is the rotation matrix taking the body coordinate basis to the world coordinate basis, $\omega(t) \in \mathbb{R}^3$ is the angular velocity of the body relative to the world expressed in body coordinates, $g \in \mathbb{R}^3$ is the gravitational field expressed in world coordinates, $m \in \mathbb{R}_+$ is the body's total mass, and $f(t) \in \mathbb{R}^3$ is the net force at the COM expressed in body coordinates.\\
+
+The net force is generated by the collective thrust $u(t) \in \mathbb{R}$ and aerodynamic forces. A simplified aerodynamic model (visualized in Figure \ref{fig:aero_model}) is used to keep the whole model tractable and easy to fit while capturing the overall effects needed for aerial maneuvering.
+\begin{equation}
+  f = \begin{bmatrix} u - c_d v_x \\ 0 \\ -c_l v_z \end{bmatrix}
+\end{equation}
+
+The ``drag coefficient'' $c_d \in \mathbb{R}_+$ tunes the UAV's top flight speed, while the ``lift coefficient'' $c_l \in \mathbb{R}_+$ tunes the UAV's nominal angle-of-attack (AoA). Both of these coefficients should be set to zero for multirotors, which reduces this guidance model to the one used consistently in multirotor MPC literature \cite{mpc}.\\
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{inc/aero_model.png}
+  \caption{Visualization of the planner's aerodynamic model. Both the multirotor and fixed-wing are assumed to have rightward velocity. The multirotor, with $c_d = c_l = 0$, maintains this motion by keeping its collective thrust $u$ mostly vertical to balance gravity, but angled slightly rightward. Meanwhile, the fixed-wing points its collective thrust nearly rightward, with a slightly upward angle so that its wings generate lift $-c_l v_z$ to balance gravity.}
+  \label{fig:aero_model}
+\end{figure}
+
+Even if $c_d$ and $c_l$ are misspecified, the UAV can still fly owing to the feedback inherent to MPC. E.g., if the UAV requires a larger AoA to maintain altitude than the model predicts, it will descend, and the optimization will re-solve for a new trajectory with a larger AoA. Then, in flight (physical or simulation), $c_d$ and $c_l$ can be tuned.\\
+
+It is imperative for the planner to understand that, for a fixed-wing, as airspeed $v_a(t) \in \mathbb{R}$ goes to zero, so does its authority over $\omega$. However, we don't want to break the simplifying abstraction that $\omega$ is a ``control,'' so instead of telling the planner what happens as airspeed drops, we instead impose a state constraint that airspeed remain above a specified minimum $\underbar{v}_a \in \mathbb{R}_+$.
+\begin{align}
+  v_a = v_x + c_s u\\
+  v_a > \underbar{v}_a
+\end{align}
+
+The airspeed calculation depends on the collective thrust through proportionality $c_s \in \mathbb{R}_+$ in addition to the forward velocity $v_x(t) \in \mathbb{R}$. This is to account for aerobatic fixed-wings capable of hovering by blowing enough air over their own control-surfaces. Wind can also easily be incorporated if measured.\\
+
+The objective of the trajectory optimization is to minimize the integrated tracking error between the UAV's position and the desired position $r(t) \in \mathbb{R}^3$, plus regularization terms on orientation and control effort, and penalty terms for the constraints.
+\begin{equation}
+  J^* = \min_{u, \omega} \frac{1}{2t_n} \int_{0}^{t_n} j \,dt
+\end{equation}
+\begin{align}
+  j\ =\ &||p - r||^2_{\Gamma_p} \tag{position error}\\
+  \ +\ &||Rv - \dot{r}||^2_{\Gamma_v} \tag{velocity error}\\
+  \ +\ &2\big{(}\gamma_x(1-R^{\tr}_x\frac{\dot{r}}{||\dot{r}||}) + \gamma_z(1+R^{\tr}_z\frac{g}{||g||})\big{)} \tag{alignment regularization}\\
+  \ +\ &\gamma_u(u - \underbar{u})^2 + ||\omega||^2_{\Gamma_\omega} \tag{effort regularization}\\
+  \ +\ &\kappa_u\big{(}\min\{0,u-\underbar{u}\}^2 + \max\{0,u-\bar{u}\}^2\big{)} \tag{thrust constraint penalty}\\
+  \ +\ &\kappa_{v_a}\min\{0,v_a-\underbar{v}_a\}^2 \tag{airspeed constraint penalty}
+\end{align}
+
+The alignment regularization term entices the UAV to fly facing forward and right-side-up. Its weights can be made small as it just needs to resolve some arbitrary freedom in the orientation state (e.g. multirotors can translate invariant to their yaw).\\
+
+This planner concisely meets the ``one size fits all'' goal because its dependence on UAV type/configuration is smoothly parameterized in the straight-forward way summarized in Table \ref{tab:aero_model_table}. Furthermore, hovering, loiters (orbits), and of course path tracking are all in a sense ``emergent'' behaviors specifiable through the same interface: path $r(t)$.\\
+
+For example, if hovering is deemed physically feasible by the model, the optimization will ``select'' it to track a stationary point, else the closest trajectory in an $L_2$ sense will be a loiter. Finally, if the user wants to mandate a specific type of loiter (say they are nervous about whether the optimization will determine it autonomously), they can just explicitly specify that actual path.\\
+
+\begin{table}[h]
+  \centering
+  \begin{tabular}{|c|c|c|c|}
+    \hline
+    \textbf{Type}           & $c_l$ & $c_s$ & $\omega_z$ \\ \hline
+    Multirotor              & 0     & 0     & $\pm$      \\ \hline
+    Conventional Fixed-Wing & +     & 0     & $\pm$      \\ \hline
+    Aerobatic Fixed-Wing    & +     & +     & $\pm$      \\ \hline
+    Delta Fixed-Wing        & +     & 0     & 0          \\ \hline
+  \end{tabular}
+  \caption{Simple parameter choices that configure the planner for various UAV types. The $\omega_z$ column expresses that for delta (rudderless) fixed-wings, one can just remove $\omega_z$ as a decision variable by assuming it is nominally zero.}
+  \label{tab:aero_model_table}
+\end{table}
+
+MPC is currently the dominant state-of-the-art for robot motion planning, owing to the modern processors powerful enough to carry it out and advancements in efficient optimization routines. We solve our trajectory optimization problem via differential dynamic-programming (DDP), which is a second-order method with a rich theoretical foundation and history of successful application \cite{planner_1}. By Taylor-approximation of the dynamics, DDP allows for a natural handling of the $\mathbb{SO}3$ orientation part of the state.
+
+%%%%%%%%%%
+
+\section{Attitude Regulator}
+\label{sec:regulator}
+
+To achieve the angular velocity $\omega^*$ commanded by the planner, the regulator computes a torque $\tau(t) \in \mathbb{R}^3$ that will influence the angular velocity dynamic (Euler equations),
+\begin{equation}
+  \dot{\omega} = M^{-1}(\tau + \eta - \omega \times M \omega)
+\end{equation}
+
+where $M \in \mathbb{R}^{3\times 3}_+$ is the positive-definite inertia tensor in body coordinates and $\eta(t) \in \mathbb{R}^3$ is the net uncontrolled aerodynamic torque in body coordinates. It is difficult to model $\eta$ without extensive data collection that is usually out-of-scope for autonomy-focused programs, so we will rely strictly on feedback to compute $\tau$.\\
+
+Consider the following Lyapunov (``error energy'') function,
+\begin{equation}
+  \ell = \frac{1}{2} || \omega^* - \omega || ^2
+\end{equation}
+
+Its rate-of-change (considering our dynamic) is,
+\begin{equation}
+  \dot{\ell} = (\omega^* - \omega)^{\tr} \big{(}\dot{\omega}^* - M^{-1}(\tau + \eta - \omega \times M \omega)\big{)} \label{eqn:lyapunov_derivative}
+\end{equation}
+
+We employ the usual feedback-linearizing control law \cite{regulator_2},
+\begin{gather}
+  \tau = M\big{(}\dot{\omega}^* + K(\omega^* - \omega)\big{)} + \omega \times M \omega - \hat{\eta} \label{eqn:control_law}
+\end{gather}
+
+where $K \in \mathbb{R}^{3\times 3}_+$ is a positive-definite ``proportional gain'' tensor in body coordinates and $\hat{\eta}(t) \in \mathbb{R}^3$ is an adaptation we will define shortly. Substituting Eq. \ref{eqn:control_law} into \ref{eqn:lyapunov_derivative},
+\begin{equation}
+  \dot{\ell}\ =\ -(\omega^* - \omega)^{\tr} K (\omega^* - \omega)\ + \ (\omega^* - \omega)^{\tr} M^{-1} (\hat{\eta} - \eta) \label{eqn:lyapunov_result}
+\end{equation}
+
+The leftmost term is negative-definite and thus always assists with decreasing $\ell$ (the error energy). If the rightmost term can be made negative-definite as well, then the error will definitely decay ($\omega^* - \omega \to 0$). We cannot specify $\hat{\eta}$ to guarantee this without the difficult modeling of $\eta$, but we can employ feedback yet again to adapt $\hat{\eta}$ online in a heuristically helpful way known as the ``MIT rule'' \cite{regulator_1}.\\
+
+It is reasonable to assume that $\eta$ is a function of not just the UAV's angular velocity, but also its translational velocity (and the wind vector, if measured). Specifically, the aerodynamic forces will generate a torque normal to the plane spanned by the UAV's velocity and its natural direction of forward flight (assumed to be $x$). This is the torque that either passively stabilizes the UAV's velocity into alignment with its forward direction (i.e. fights sideslip), or acts to flip the UAV backwards (if the aerodynamic center is ahead of the COM). Thus we finitely parameterize $\hat{\eta}$ as,
+\begin{equation}
+\hat{\eta}(\omega, v; W) = W\xi = W\begin{bmatrix} \omega \\ x \times v \\ 1 \end{bmatrix} \label{eqn:adaptive_form}
+\end{equation}
+with parameters $W(t) \in \mathbb{R}^{3 \times 7}$ (initialized to zero) to be learned online via gradient descent of the error energy rate-of-change. We compute the gradient of Eq. \ref{eqn:lyapunov_result},
+\begin{align}
+  \nabla_{\mbox{\tiny{W}}}\dot{\ell} &= (\omega^* - \omega)^{\tr} M^{-1} \nabla_{\mbox{\tiny{W}}}\hat{\eta}\\
+  &= M^{-1} (\omega^* - \omega) \otimes \xi
+\end{align}
+
+We adapt $W$ to oppose this gradient with ``learning-rate'' $\Gamma \in \mathbb{R}^{3 \times 3}_+$ in order to make Equation \ref{eqn:lyapunov_result} pursue negative-definiteness.
+\begin{equation}
+  \dot{W} = - \Gamma M^{-1} (\omega^* - \omega) \otimes \xi \label{eqn:adaptive_law}
+\end{equation}
+
+Equations \ref{eqn:control_law}, \ref{eqn:adaptive_form} and \ref{eqn:adaptive_law} together fully define the controller. Note that the affine $1$-component of $\xi$ serves to generate an ordinary ``integral term.'' Thus, by choice of gains alone, this controller can reduce to the ubiquitous fixed-gain PI-loop that is used for most autopilot's angular velocity control.\\
+
+Furthermore, if $M$ is unknown (say the user doesn't have a mechanical CAD model of their UAV), it can be ``absorbed into the gains'' -- i.e. just let $M$ be an identity matrix and compensate the performance via tuning of $K$ and $\Gamma$.\\
+
+Finally, note that during this controller's development, the adaptive form in Equation \ref{eqn:adaptive_form} was originally a multilayer perceptron. However, during simulation tests, no additional performance was seen using hidden layers, so the form was reduced to the linear one shown here. Simulation results are shown in Figure \ref{fig:control_sim}.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{inc/control_sim.png}
+  \caption{Simulation results for a fixed-wing UAV tracking an oscillatory angular velocity trajectory in flight using various controllers. The typical fixed-gain PI-loop ($\xi = 1$) tracks the ideal not too well. Using a gradient-based adaptation with $\xi = [\omega\ 1]^{\tr}$ actually somewhat degrades performance. Finally, our proposed controller with $\xi = [\omega\ x \times v\ 1]^{\tr}$ tracks very effectively.}
+  \label{fig:control_sim}
+\end{figure}
+
+\clearpage
+
+%%%%%%%%%%
+
+\section{Actuation Allocator}
+\label{sec:allocator}
+
+With the collective thrust $u^*$ and torque $\tau^*$ now chosen (by the planner and regulator respectively), the allocator must decide on actuator effort signals that will best cause the UAV to experience a net actuator wrench (at the COM) of,
+\begin{equation}
+  w^* = \begin{bmatrix} u^* \\ 0 \\ 0 \\ \tau^* \end{bmatrix}
+\end{equation}
+
+The contribution that thrusters (motors with propellers) make to the net actuator wrench is relatively simple to model. As shown in Figure \ref{fig:thruster_test}, a quadratic polynomial nicely maps actuator effort (PWM percent duty-cycle) to force magnitude \cite{thruster}. We'll denote the scalar coefficients of this offset-free quadratic as $c_1$ and $c_2$. Reaction torque may also be measured with a slightly more sophisticated setup where the thruster is mounted to a torsional load-cell, and a linear fit is made from force to reaction torque with scalar coefficient $c_r$. The wrench from thruster $i$ is then,
+\begin{equation}
+  w_i = (c_{1_i}\zeta_i + c_{2_i}\zeta_i^2) \begin{bmatrix} \delta_i \\ l_i \times \delta_i + c_{r_i}\delta_i \end{bmatrix}
+\end{equation}
+
+where $\zeta_i \in [0, 1]$ is the $i^\text{th}$-thruster's effort value, $\delta_i$ is its direction in body coordinates, and $l_i$ is the vector from the COM to its mounting point in body coordinates. Conveniently, for trimmed mono-prop or counter-rotating bi-prop UAVs we have $c_{r_i} = 0$, $\delta_i = \begin{bmatrix}1 & 0 & 0\end{bmatrix}^{\tr}$, and $l_i \times \delta_i = 0_3$ (unless you want to utilize each propeller of the bi-prop independently for yaw authority -- a neat trick to emulate a rudder).\\
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{inc/thruster_test.png}
+  \caption{A simple test to characterize a UAV's thrusters. A few \{effort (PWM), force\} data points are collected and a quadratic is fit.}
+  \label{fig:thruster_test}
+\end{figure}
+
+Control-surfaces are far more difficult to model. The usual paradigm for autopilots is to not model them, but instead to tune ``mixing factors'' that specify what proportionality of the torque is dedicated to each control-surface. (This is usually simple to do because on standard fixed-wing UAVs, each control-surface serves an independent rotational degree of freedom: aileron for roll, elevator for pitch, rudder for yaw). We can adopt the same computation in this wrench framework by approximating the wrench of the $j^{\text{th}}$-control-surface with normalized deflection $\zeta_j \in [-1, 1]$ as,
+\begin{equation}
+  w_j = c_j \zeta_j \begin{bmatrix}0_3 \\ \delta_j\end{bmatrix}
+\end{equation}
+
+where $\delta_j$ is the ``torque contribution direction'' for that surface. E.g., $\delta_{\text{ailerons}} = \begin{bmatrix}1 & 0 & 0\end{bmatrix}^{\tr}$. A large $c_j$ magnitude will result in a smaller $\zeta_j$ being allocated to surface $j$.\\
+
+The control allocation problem can then be posed as,
+\begin{align}
+  \min_{\zeta}\ \Big{|}\Big{|}w^* - \Big{(}&\sum_i w_i + \sum_j w_j\Big{)}\Big{|}\Big{|}^2 + \gamma_{\mbox{\tiny$\zeta$}} \big{|}\big{|}\zeta\big{|}\big{|}^2 \\
+  \text{s.t.}\ \ \ 0 \leq\ &\zeta_i \leq 1\ \ \ \forall i\in \{\text{thrusters}\}\\
+  -1 \leq\ &\zeta_j \leq 1\ \ \ \forall j\in \{\text{surfaces}\}
+\end{align}
+
+The $L_2$-regularization entices redundant actuators to be allocated in a way that minimizes power usage. This convex problem is solved by sequential quadratic programming (SQP).
+
+%%%%%%%%%%
+
+\section{State Estimator}
+\label{sec:estimator}
+
+All of the models presented so far are simplified and tailored for the purpose of the specific algorithms employing them. For example, the planner's aerodynamic model captures just enough phenomena to make sense of aerial maneuvering, but it relies on the repeated recalculations of the MPC-loop to actually be useful. The model otherwise has very limited predictive power.\\
+
+A process model for state estimation generally needs predictive power, even if such predictions are probabilistic. Of course, this again begs for expensive data-collects and/or CFD to characterize all anticipated aerodynamic regimes and uncertainties. The robotics community circumvents this by leveraging the availability of high-quality inertial measurement units (IMUs). The accelerometer can effectively be used as $f/m$ in Equation \ref{eqn:newtons_law}, and the gyroscope as $\omega$ in Equation \ref{eqn:rotation_dynamic}.\\
+
+Such IMU-driven process models fused with all other sensors (barometer, magnetometer, etc.) via an extended or unscented Kalman filter is considered the de-facto standard for UAV state estimation \cite{estimator_2} \cite{mit_fixed_wing}. Moving-horizon estimation (MHE) is growing in popularity for simultaneous localization and mapping (SLAM) on UAVs, but SLAM is still an active research field that Unitair is intended to sit beneath, not solve. If the Unitair estimator is used directly with exteroception sensors like a LIDAR, it will require a pre-mapped environment and leverage the Gaussian particle-filter (GPF) technique detailed in \cite{mit_fixed_wing} to meld nicely with the Kalman filter.\\
+
+Unitair's estimator uses an extended Kalman filter (EKF), rather than unscented. This is because there is a tremendous amount of sparsity in the model Jacobians that can only be leveraged by an EKF to dramatically reduce computational load and increase bandwidth. (The largest Jacobian is only 10\% dense). We argue that incorporating measurements at a higher rate is well worth the loss of second-order convergence theorized for the UKF.\\
+
+The estimator tracks the following variables,
+\begin{itemize}
+  \small
+  \item $p \in \mathbb{R}^3$: Position in world-coordinates of the body-origin
+  \item $v \in \mathbb{R}^3$: Velocity in body-coordinates of the body-origin relative to the world-frame
+  \item $a \in \mathbb{R}^3$: Acceleration in body-coordinates of the body-origin relative to the world-frame
+  \item $q \in \mathbb{SO}3$: Orientation of body-coordinates relative to world-coordinates, as unit-quaternion
+  \item $\omega \in \mathbb{R}^3$: Angular velocity in body-coordinates of body-frame relative to world-frame
+  \item $b_a \in \mathbb{R}^3$: Bias of the inertial acceleration input
+  \item $b_\omega \in \mathbb{R}^3$: Bias of the inertial angular velocity input
+  \item $\nu \in \mathbb{R}^3$: Velocity in world-coordinates of the local wind relative to the world-frame
+\end{itemize}
+
+The body-coordinates are defined by the IMU. Transformation of this state to COM-centered coordinates for the purpose of control is handled with a COM parameter in the code. Letting a prime denote the discrete $\Delta t$-advance operator, the process model is,
+\begin{align}
+  p' &= p + R_q (v \mbox{\small$\Delta t$} + a \tfrac{\Delta t^2}{2})\\
+  v' &= v + a \mbox{\small$\Delta t$}\\
+  a &= (\mu_a - b_a - \tfrac{\epsilon_a}{\sqrt{\Delta t}}) + R_q^{\tr} g - \omega \times v\\
+  q' &= q e^{\omega \Delta t}\\
+  \omega &= \mu_\omega - b_\omega - \tfrac{\epsilon_\omega}{\sqrt{\Delta t}}\\
+  b_a' &= b_a + \epsilon_{b_a}\mbox{\small$\sqrt{\mbox{\small$\Delta t$}}$}\\
+  b_\omega' &= b_\omega + \epsilon_{b_\omega}\mbox{\small$\sqrt{\mbox{\small$\Delta t$}}$}\\
+  \nu' &= \nu + \epsilon_{\nu}\mbox{\small$\sqrt{\mbox{\small$\Delta t$}}$}
+\end{align}
+
+where all $\epsilon$ variables are Gaussian white noise (Euler-Maruyama discretized), $R_q$ is the vector-rotation operator corresponding to $q$, $\mu_a$ is the accelerometer measurement, and $\mu_\omega$ is the gyroscope measurement. Analytical Jacobians are provided in \cite{estimator_2}.\\
+
+Note that the discretized evolution of the attitude state (as well as the computation of its Jacobian and innovation) follow the Lie-algebraic formulation described in \cite{lie_filter}. EKFs that employ this formulation are sometimes referred to as ``multiplicative'' or ``invariant'' and are the dominant paradigm for high-performance attitude estimation.\\
+
+The International Standard Atmosphere relations are used to model the proportionality between the barometer measurements and $p_z$ (altitude). The World Magnetic Model is used to predict the local magnetic field, which is then subjected to hard/soft distortions and rotated to model the magnetometer measurements. The airspeed sensor is modeled as reading $v - \nu$ projected onto its direction and clipped positive. Motion-capture and GPS are currently treated as ``loosely-coupled position measurements'' \cite{estimator_2}.\\
+
+The process model is continually integrated with the most recent IMU measurements (the integration timestep can be much smaller than the IMU update rate). At each loop, any queued sensor measurements are fused via the EKF correct step in the order they arrived. Measurement timestamps are used to discard extremely outdated information.
+
+%%%%%%%%%%
+
+\section{Simulation}
+\label{sec:simulation}
+
+Because all of Unitair's algorithms are run on a single SBC, software-in-the-loop (SIL) and hardware-in-the-loop (HIL) simulations are the same thing. The simulator itself can be run on the UAV's SBC, or the Unitair algorithms can be run on a development machine (the same loop-rates are achieved in either case).\\
+
+Unitair can in principle be used with any UAV simulator, but we provide immediate integration with Stokesim: an efficient, MITLL-developed UAV simulator.\\
+
+The Unitair repository contains a Stokesim plugin as well as a handful of example Stokesim configuration files for different UAV types. Please see the Stokesim repository for more details on what the simulator itself provides or how plugins work.
+
+%%%%%%%%%%
+
+\section{Organization}
+\label{sec:organization}
+
+The Unitair source-code can be found here:\\
+\url{https://github.com/Unitair-Autopilot}\\
+
+A major tenet of Unitair is that the source-code should be organized in a way that reflects the algorithm architecture, so that it is extremely easy to transition from a mathematical description of Unitair to its implementation. By design, Unitair's algorithms can support a wide variety of UAV types with simple runtime parameter choices, and thus there is not a landslide of ``features.'' The four main algorithms (planner, regulator, allocator, and estimator) are each primarily broken into four files:
+\begin{itemize}
+  \item \code{<algorithm>.hpp}: Header file declaring a class \code{Algorithm} and supporting structures
+  \item \code{<algorithm>.cpp}: Implementation file for the associated header
+  \item \code{<algorithm>\_test.cpp}: Stand-alone executable unit-test of the implementation (also serves as a demo of basic usage)
+  \item \code{<algorithm>\_node.cpp}: ROS node that instantiates an \code{Algorithm} and connects it to the other ROS nodes according to Figure \ref{fig:gnc_blocks}.
+\end{itemize}
+
+Note that the \textit{only} files that depend on ROS are the \code{*\_node.cpp} files. Thus, Unitair can easily be extended to other middlewares by writing alternative ``nodes'' (or whatever they might be called), with all processing code held pristine.\\
+
+Every declaration is currently documented with \href{https://www.doxygen.nl/index.html}{Doxygen}. However, the creation of a detailed documentation wiki with walk-throughs is mandatory during the rest of Unitair's development.\\
+
+Unitair's dependencies are minimal, requiring only some de-facto libraries for C++: Eigen, yaml-cpp, and ROS (just for the nodes). (ROS itself depends on Eigen and yaml-cpp so just installing ROS is actually sufficient). The algorithms and drivers are implemented cleanly and efficiently from scratch, thus \textit{tailoring} them for the purpose of Unitair (as opposed to roping in a variety of general libraries that would make it harder to find ``where the math actually happens'' and increase the source complexity by requiring the reader to become familiar with many more APIs).\\
+
+At the root directory, Unitair provides a ROS package complete with launch and parameter files. The launch files are applicable to any system, while the parameter files serve as examples for specific UAVs. Users are expected to,
+\begin{enumerate}
+  \item Install the Unitair ROS package on their SBC (a typical \code{catkin build})
+  \item Copy into their mission-specific repository the example Unitair parameter files for a UAV most similar to theirs
+  \item Modify the copied parameters to suit their actual system
+  \item Call Unitair's launch files with the required \code{cfg\_path} parameter set to their mission-specific directory.
+\end{enumerate}
+
+Each Unitair node provides a custom \code{reconfigure} ROS service that can be used to make that node reload the parameters at \code{cfg\_path}. Thus on-the-fly tuning is simply performed by modifying the parameter files and calling the respective service, even mid-flight. Because the parameter files themselves are modified to do this, every parameter change made is immediately tracked by the user's version control (presumably git). This makes for very clean parameter calibration and tweaking in the field.\\
+
+Unitair uses custom ROS messages to remain self-contained and clear (by mimicking Figure \ref{fig:gnc_blocks} as closely as possible). Unitair provides a Python node referred to as the ``visualizer'' that can be run on the user's groundstation computer to relay relevant Unitair messages as ROS visualization messages which can be displayed in RViz.\\
+
+Unitair comes with a high-level state-machine written in Python referred to as the ``manager.'' It provides an interface for a human to specify Unitair's mode (essentially just ``standby'' or ``path-tracking'') and to input paths. For more complex autonomy, the user is expected to replace the manager with their own nodes that live on top of Unitair. This is what the ``Mission'' block of Figure \ref{fig:gnc_blocks} represents.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\chapter{Conclusion}
+\label{cha:conclusion}
+
+We have presented Unitair, an autopilot designed to alleviate the majority of GNC-related development issues faced by UAV autonomy programs at MITLL. Unitair is currently at the end of its two year development as a TI. All of the algorithms have been implemented and tested full-stack on hardware as shown in Figure \ref{fig:flight_tests}.\\
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{inc/flight_tests.png}
+  \caption{Various flight tests of Unitair.}
+  \label{fig:flight_tests}
+\end{figure}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%% BIB
+
+\begin{thebibliography}{20}
+
+
+\bibitem{determinism_roscon}
+Lutkebohle, ``Determinism in Robotics Software'' at ROSCON, Vancouver, 2017.
+
+\bibitem{realtime_roscon}
+Kay, ``Real-time control in ROS and ROS 2'' at ROSCON, Hamburg, 2015.
+
+\bibitem{unmanned_aircraft_systems}
+FAA, ``Unmanned aircraft systems,'' 2019. \href{https://www.faa.gov/data_research/aviation/aerospace_forecasts/media/Unmanned_Aircraft_Systems.pdf}{Retrieved online}.
+
+
+\bibitem{planner_1}
+Mayne, David Q. ``Differential dynamic programming - a unified approach to the optimization of dynamic systems.'' Control and Dynamic Systems. Vol. 10. Academic Press, 1973. 179-254.
+
+\bibitem{planner_2}
+Tassa, Yuval, Nicolas Mansard, and Emo Todorov. ``Control-limited differential dynamic programming.'' IEEE ICRA, 2014.
+
+\bibitem{mpc}
+Falanga, Davide, et al. ``PAMPC: Perception-aware model predictive control for quadrotors.'' 2018 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS). IEEE, 2018.
+
+
+\bibitem{regulator_1}
+Mareels, Iven MY, et al. ``Revisiting the MIT rule for adaptive control.'' Adaptive Systems in Control and Signal Processing 1986. Pergamon, 1987. 161-166.
+
+\bibitem{regulator_2}
+Nezvadovitz, ``Observer-Side Parameter Estimation For Adaptive Control.'' (2017).
+
+
+\bibitem{allocator}
+Johansen, Tor A., and Thor I. Fossen. ``Control allocation - a survey.'' Automatica 49.5 (2013): 1087-1103.
+
+\bibitem{thruster}
+Yomchinda, Thanan. ``Simplified Propeller Model for the Study of UAV Aerodynamics using CFD method.'' 2018 5th Asian Conference on Defense Technology (ACDT). IEEE, 2018.
+
+
+\bibitem{estimator_1}
+Humpherys, Jeffrey, Preston Redd, and Jeremy West. ``A fresh look at the Kalman filter.'' SIAM review 54.4 (2012): 801-823.
+
+\bibitem{estimator_2}
+Kok, Manon, Jeroen D. Hol, and Thomas B. Schön. ``Using Inertial Sensors for Position and Orientation Estimation.'' Foundations and Trends in Signal Processing 11.1-2 (2017): 1-153.
+
+\bibitem{lie_filter}
+Hertzberg, Christoph, et al. ``Integrating generic sensor fusion algorithms with sound state representations through encapsulation of manifolds.'' Information Fusion 14.1 (2013): 57-77.
+
+
+\bibitem{mit_fixed_wing}
+Bry, Adam, et al. ``Aggressive flight of fixed-wing and quadrotor aircraft in dense indoor environments.'' The International Journal of Robotics Research 34.7 (2015).
+
+
+\end{thebibliography}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%% CLOSE
+
+\end{document}

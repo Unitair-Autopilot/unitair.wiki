@@ -1,0 +1,47 @@
+# List of all files and directories to be
+# ignored by Git version control.
+##################################################
+
+#########################
+# Custom
+#########################
+
+# Vim
+*.sw?
+
+#########################
+# LaTeX
+#########################
+
+*.aux
+*.lof
+*.log
+*.lot
+*.fls
+*.out
+*.toc
+*.fmt
+*.fot
+*.cb
+*.cb2
+.*.lb
+
+#########################
+# Python
+#########################
+
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+.Python
+*.egg
+*.egg-info/
+MANIFEST
+
+# Jupyter Notebook
+.ipynb_checkpoints
+
+##################################################
