@@ -10,7 +10,8 @@ set -e
 cd $(dirname ${0})
 
 # Make a build directory if it doesn't already exist
-mkdir -p bld
+BLD_DIR="files"
+mkdir -p ${BLD_DIR}
 
 # LaTeX requires building twice to handle adaptive content
 for i in 0 1
@@ -19,14 +20,14 @@ do
     if [ -z ${1} ]
     then
         # Compile all LaTeX sources into the build directory
-        pdflatex -output-directory=bld src/manual.tex
-        pdflatex -output-directory=bld src/theory.tex
-        pdflatex -output-directory=bld src/report_2021.tex
+        pdflatex -output-directory=${BLD_DIR} src/manual.tex
+        pdflatex -output-directory=${BLD_DIR} src/theory.tex
+        pdflatex -output-directory=${BLD_DIR} src/report_2021.tex
     else
         # Compile the specified LaTeX source
-        pdflatex -output-directory=bld "src/${1}.tex"
+        pdflatex -output-directory=${BLD_DIR} "src/${1}.tex"
     fi
 done
 
 # Remove intermediate files
-rm -r  bld/*.aux  bld/*.log  bld/*.out  bld/*.toc
+rm -r  ${BLD_DIR}/*.aux  ${BLD_DIR}/*.log  ${BLD_DIR}/*.out  ${BLD_DIR}/*.toc
